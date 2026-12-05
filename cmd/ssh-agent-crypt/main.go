@@ -8,7 +8,7 @@ import (
 	"os"
 	"strings"
 
-	sshagentcrypt "github.com/131/ssh-agent-crypt"
+	sshagentcrypt "github.com/131/ssh-agent-crypt/v2"
 )
 
 func usage() {
@@ -17,7 +17,7 @@ func usage() {
   %[1]s -decrypt [key]   < encrypted > plaintext
 
 Key can be:
-  - path to a key file
+  - path to an OpenSSH public key file (key must be loaded in the agent)
   - key comment (e.g. "user@host")
   - SHA256 fingerprint
   - MD5 fingerprint

@@ -12,7 +12,7 @@ Usage:
   $0 -decrypt [key]   < encrypted > plaintext
 
 Key can be:
-  - path to a key file
+  - path to an OpenSSH public key file (key must be loaded in the agent)
   - key comment (e.g. "user@host")
   - SHA256 fingerprint
   - MD5 fingerprint
@@ -35,7 +35,6 @@ fail() {
 
 MODE=encrypt
 KEY=
-KEY_FILE=
 
 case "${1:-}" in
   -decrypt)
@@ -55,30 +54,32 @@ esac
 # fingerprint still wins when decrypting v2/v3 payloads.
 DEFAULT_KEY="${SSH_AGENT_CRYPT_KEY:-${VAUTH_USER_IDENTITY:-${VAUTH_USER_MAIL:-}}}"
 
-classify_key() {
-  local first_line
-  if [ -n "$KEY" ] && [ -f "$KEY" ]; then
-    IFS= read -r first_line < "$KEY" || true
-    case "$first_line" in
-      ssh-*|ecdsa-sha2-*|sk-ssh-*|sk-ecdsa-*) ;;
-      *) KEY_FILE="$KEY" ;;
-    esac
-  fi
-}
-
 get_agent_keys() {
   ssh-add -L
 }
 
 resolve_key() {
-  local input="$KEY" lookup keys line sha256 md5
+  local input="$KEY" lookup keys line sha256 md5 pub_type='' pub_blob='' key_type key_blob
 
-  [ -n "$KEY_FILE" ] && return
-  [ -n "$input" ] && [ -f "$input" ] && { cat "$input"; return; }
+  if [ -n "$input" ] && [ -f "$input" ]; then
+    read -r pub_type pub_blob _ < "$input" || true
+    [[ "$pub_type" =~ ^(ssh-|ecdsa-sha2-|sk-) && "$pub_blob" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || fail "Expected an OpenSSH public key file"
+    check_algo "$pub_type $pub_blob"
+  fi
 
   keys=$(get_agent_keys) || fail "Unable to list ssh-agent keys"
   [ -n "$keys" ] || fail "No keys in ssh-agent"
   [ -z "$input" ] && { printf '%s\n' "$keys" | head -n1; return; }
+
+  if [ -n "$pub_blob" ]; then
+    while read -r key_type key_blob _; do
+      if [ "$key_type" = "$pub_type" ] && [ "$key_blob" = "$pub_blob" ]; then
+        printf '%s %s\n' "$key_type" "$key_blob"
+        return
+      fi
+    done <<< "$keys"
+    fail "Public key is not loaded in ssh-agent"
+  fi
 
   lookup=${input#MD5:}
   lookup=${lookup//:/}
@@ -96,22 +97,8 @@ resolve_key() {
 }
 
 check_algo() {
-  local algo key_info
-  if [ -n "$KEY_FILE" ]; then
-    # -l can inspect encrypted OpenSSH keys without unlocking them. Signing
-    # may still use the agent, or ssh-keygen's existing passphrase prompt.
-    # A regular input descriptor avoids ssh-keygen preferring a stale .pub
-    # sibling; do not pipe the private key (the reader needs to seek).
-    key_info=$(ssh-keygen -lf /dev/stdin < "$KEY_FILE") || fail "Unable to inspect key file: $KEY_FILE"
-    case "${key_info##* }" in
-      '(RSA)') algo=ssh-rsa ;;
-      '(ED25519)') algo=ssh-ed25519 ;;
-      '(ECDSA)') algo="ecdsa-sha2-nistp${key_info%% *}" ;;
-      *) algo="${key_info##* }" ;;
-    esac
-  else
-    algo=$(printf '%s\n' "$1" | awk '{print $1}')
-  fi
+  local algo
+  algo=$(printf '%s\n' "$1" | awk '{print $1}')
 
   case "$algo" in
     ssh-rsa|rsa-sha2-256|rsa-sha2-512|ssh-ed25519) ;;
@@ -122,22 +109,16 @@ check_algo() {
 
 # derive_keys <salt_b64> <pubkey> <namespace>
 derive_keys() {
-  local material source namespace="$3"
+  local material namespace="$3"
 
-  source="from ssh-agent"
-  [ -n "$KEY_FILE" ] && source="from key file: $KEY_FILE"
   material=$(
-    if [ -n "$KEY_FILE" ]; then
-      printf '%s' "$1" | ssh-keygen -Y sign -f /dev/fd/3 -n "$namespace" 3< "$KEY_FILE" 2>/dev/null
-    else
-      printf '%s' "$1" | ssh-keygen -Y sign -f <(printf '%s\n' "$2") -n "$namespace" 2>/dev/null
-    fi |
+    printf '%s' "$1" | ssh-keygen -Y sign -f <(printf '%s\n' "$2") -n "$namespace" 2>/dev/null |
       awk '/BEGIN SSH SIGNATURE/{f=1;next}/END SSH SIGNATURE/{f=0}f' |
       tr -d '\n' |
       openssl base64 -d -A |
       openssl dgst -sha512 -hex -r |
       awk '{print $1}'
-  ) || fail "Unable to derive key material $source"
+  ) || fail "Unable to derive key material from ssh-agent"
 
   printf '%s %s\n' \
     "$(printf 'enc:%s' "$material" | openssl dgst -sha256 -hex -r | awk '{print $1}')" \
@@ -150,14 +131,9 @@ encrypt() {
   input_b64=$(openssl base64 -A)
 
   [ -n "$KEY" ] || KEY="$DEFAULT_KEY"
-  classify_key
   pubkey=$(resolve_key)
   check_algo "$pubkey"
-  if [ -n "$KEY_FILE" ]; then
-    fingerprint=$(ssh-keygen -lf /dev/stdin < "$KEY_FILE" | awk '{print $2}')
-  else
-    fingerprint=$(printf '%s\n' "$pubkey" | ssh-keygen -lf /dev/stdin | awk '{print $2}')
-  fi
+  fingerprint=$(printf '%s\n' "$pubkey" | ssh-keygen -lf /dev/stdin | awk '{print $2}')
 
   salt_b64=$(openssl rand -base64 32 | tr -d '\n')
   iv_hex=$(openssl rand -hex 16 | tr -d '\n')
@@ -209,7 +185,6 @@ decrypt() {
       ;;
   esac
 
-  classify_key
   pubkey=$(resolve_key)
   check_algo "$pubkey"
 

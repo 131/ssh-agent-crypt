@@ -5,8 +5,8 @@ Back to the [README](README.md).
 ## Node API
 
 The asynchronous JavaScript API implements the same flow as Bash using Node
-crypto and `ssh2` for agent access, key parsing and SSH signatures.
-No subprocesses, Bash or OpenSSL:
+crypto and `ssh-agent-js` for agent access. No `ssh2`, subprocesses, Bash or
+OpenSSL in the Node implementation:
 
 ```js
 const {encrypt, decrypt} = require('ssh-agent-crypt');
@@ -14,16 +14,18 @@ const armored = await encrypt('secret');
 const plaintext = (await decrypt(armored)).toString();
 ```
 
-Both functions accept an optional key selector and an environment override:
-`encrypt(input, key, {env})` (`env.SSH_AUTH_SOCK`, `env.SSH_AGENT_CRYPT_KEY` and the
-`VAUTH_USER_*` fallbacks are read from it). `encrypt` takes a string or a `Buffer` and
+Both functions accept an optional key selector (comment, fingerprint or
+OpenSSH public key file) and an environment override. The matching key must
+already be loaded in the agent; private key files are rejected.
+`encrypt(input, key, {env})` reads `env.SSH_AUTH_SOCK`, `env.SSH_AGENT_CRYPT_KEY` and the
+`VAUTH_USER_*` fallbacks. `encrypt` takes a string or a `Buffer` and
 resolves to the armored line; `decrypt` resolves to the plaintext as a
 `Buffer`. Failures reject.
 
 ## Go API and CLI
 
 ```go
-import sshagentcrypt "github.com/131/ssh-agent-crypt"
+import sshagentcrypt "github.com/131/ssh-agent-crypt/v2"
 
 armored, err := sshagentcrypt.Encrypt([]byte("secret"), "", nil)
 plaintext, err := sshagentcrypt.Decrypt([]byte(armored), "", nil)
@@ -39,12 +41,10 @@ The Go CLI mirrors the Bash one; it is the binary attached to releases.
 
 ## Agent transport
 
-Node and Go only need a reachable agent at `SSH_AUTH_SOCK` (Unix socket, or a
-Windows named pipe such as `\\.\pipe\openssh-ssh-agent`). On Windows without
-`SSH_AUTH_SOCK`, the Go implementation connects to the running Pageant (0.75
-or later, whose named pipe is derived the way PuTTY does it), and falls back
-to the Windows OpenSSH agent pipe; the Node implementation uses the legacy
-Pageant window protocol.
+Node requires `SSH_AUTH_SOCK` (a Unix socket or Windows named pipe such as
+`\\.\pipe\openssh-ssh-agent`). There is no implicit Node fallback. The native
+Go implementation retains its Pageant and OpenSSH pipe autodiscovery on
+Windows when no socket is configured.
 
 The Bash CLI needs `bash`, `openssl` and `ssh-agent`, `ssh-add`, `ssh-keygen`.
 

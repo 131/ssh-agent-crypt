@@ -191,29 +191,37 @@ func TestCrossImplementationsAndSelectors(t *testing.T) {
 	}
 }
 
-func TestPrivateKeyFileWithoutAgent(t *testing.T) {
+func TestPublicKeyFileRequiresAgentAndPrivateFilesAreRejected(t *testing.T) {
 	a := startAgent(t)
-	options := &Options{AgentSocket: "/nonexistent/agent.sock"}
 	for _, keyType := range []string{"ed25519", "rsa"} {
-		key := a.createKey("private-"+keyType+"@test", keyType)
-		a.env = append(a.env, "SSH_AUTH_SOCK=")
-		armored, err := Encrypt([]byte("private key"), key, options)
+		key := a.createKey("public-"+keyType+"@test", keyType)
+		a.addKey(key)
+		armor, err := Encrypt([]byte("via agent"), key+".pub", a.options())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := a.bash([]byte(armored), "-decrypt", key); string(got) != "private key" {
-			t.Fatalf("bash: %q", got)
+		if got, err := Decrypt([]byte(armor), key+".pub", a.options()); err != nil || string(got) != "via agent" {
+			t.Fatalf("public selector: %q %v", got, err)
 		}
-		if got, err := Decrypt(a.bash([]byte("reverse"), key), key, options); err != nil || string(got) != "reverse" {
-			t.Fatalf("go: %q %v", got, err)
+		withoutAgent := &Options{AgentSocket: "/nonexistent/agent.sock"}
+		if _, err := Encrypt([]byte("must not encrypt"), key+".pub", withoutAgent); err == nil {
+			t.Fatal("public file worked without an agent")
+		}
+		for _, options := range []*Options{a.options(), withoutAgent} {
+			if _, err := Encrypt([]byte("must not encrypt"), key, options); err == nil || !strings.Contains(err.Error(), "public key file") {
+				t.Fatalf("private file encryption: %v", err)
+			}
+			if _, err := Decrypt([]byte(armor), key, options); err == nil || !strings.Contains(err.Error(), "public key file") {
+				t.Fatalf("private file decryption: %v", err)
+			}
 		}
 	}
 }
 
 // TestFixtures pins the armor formats: v1 and v2 samples were produced by the
 // pre-v3 implementations, v3 by the current one, all with the fixture keys.
-// Every implementation must read every version, through the agent and through
-// the key file, and a relabeled header must fail authentication.
+// Every implementation must read every version via the agent, including when
+// selected by a public key file, and reject a relabeled header.
 func TestFixtures(t *testing.T) {
 	for _, keyType := range []string{"ed25519", "rsa"} {
 		t.Run(keyType, func(t *testing.T) {
@@ -226,7 +234,7 @@ func TestFixtures(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				selectors := []string{key, key + ".pub", "fixture-" + keyType + "@test"}
+				selectors := []string{key + ".pub", "fixture-" + keyType + "@test"}
 				if version != "v1" {
 					selectors = append(selectors, "")
 				}
@@ -254,7 +262,7 @@ func TestFixtures(t *testing.T) {
 						} else {
 							changed[i] = "a" + changed[i][1:]
 						}
-						if got, err := Decrypt([]byte(Prefix+strings.Join(changed, ".")), key, a.options()); err == nil || err.Error() != "Authentication failed" || len(got) != 0 {
+						if got, err := Decrypt([]byte(Prefix+strings.Join(changed, ".")), key+".pub", a.options()); err == nil || err.Error() != "Authentication failed" || len(got) != 0 {
 							t.Fatalf("v3 field %d mutation: %q %v", i, got, err)
 						}
 					}
@@ -267,7 +275,7 @@ func TestFixtures(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					for _, selector := range []string{key, key + ".pub", "fixture-" + keyType + "@test"} {
+					for _, selector := range []string{key + ".pub", "fixture-" + keyType + "@test"} {
 						options := &Options{AgentSocket: a.socket, Rand: bytes.NewReader(append(salt, iv...))}
 						got, err := Encrypt([]byte("legacy token"), selector, options)
 						if err != nil || got != string(armored) {
@@ -431,11 +439,9 @@ func TestECDSAKeyFilesRejectedWithoutAgent(t *testing.T) {
 	key := a.createKey("ec-file@test", "ecdsa")
 	a.addKey(key)
 	for _, socket := range []string{a.socket, "/nonexistent/agent.sock"} {
-		for _, selector := range []string{key, key + ".pub"} {
-			armor, err := Encrypt([]byte("must not encrypt"), selector, &Options{AgentSocket: socket})
-			if err == nil || !strings.HasPrefix(err.Error(), "Unsupported key type: ecdsa-sha2-") || armor != "" {
-				t.Fatalf("%s %s: %q %v", socket, selector, armor, err)
-			}
+		armor, err := Encrypt([]byte("must not encrypt"), key+".pub", &Options{AgentSocket: socket})
+		if err == nil || !strings.HasPrefix(err.Error(), "Unsupported key type: ecdsa-sha2-") || armor != "" {
+			t.Fatalf("%s: %q %v", socket, armor, err)
 		}
 	}
 }

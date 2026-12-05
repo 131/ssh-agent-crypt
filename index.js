@@ -1,41 +1,25 @@
 'use strict';
 
 const fs = require('fs');
-const {promisify} = require('util');
-const {utils: {parseKey}} = require('ssh2');
-const {createAgent} = require('ssh2/lib/agent');
+const net = require('net');
+const Agent = require('ssh-agent-js/client');
 const {randomBytes, createHash, createHmac, createCipheriv, createDecipheriv, timingSafeEqual} = require('crypto');
 
 const PREFIX = 'ssh-agent-crypt:v3:';
 const NAMESPACE = 'ssh-agent-crypt';
 const LEGACY = {'ssh-agent-crypt:v2:': {namespace: 'file', fingerprint: true}, 'ssh-agent-crypt:v1:': {namespace: 'file', fingerprint: false}};
 
-function fingerprint(key) {
-  return 'SHA256:' + createHash('sha256').update(key.getPublicSSH()).digest('base64').replace(/=+$/, '');
-}
-
-async function resolveKey(selector, agent) {
-  if(selector && fs.existsSync(selector)) {
-    let key = parseKey(fs.readFileSync(selector));
-    if(key instanceof Error)
-      throw key;
-    if(Array.isArray(key))
-      key = key[0];
-    return key;
-  }
-  const keys = await promisify(agent.getIdentities.bind(agent))();
-  if(!keys.length)
-    throw new Error('No keys in ssh-agent');
-  if(!selector)
-    return keys[0];
-  for(const key of keys) {
-    const blob = key.getPublicSSH();
-    const sha256 = fingerprint(key);
-    const md5 = createHash('md5').update(blob).digest('hex');
-    if(key.comment === selector || sha256 === selector || md5 === selector.replace(/^MD5:/, '').replace(/:/g, ''))
-      return key;
-  }
-  throw new Error(`Key not found: ${selector}`);
+function publicKeyFile(selector) {
+  if(!selector || !fs.existsSync(selector))
+    return null;
+  const line = fs.readFileSync(selector, 'utf8').trim();
+  const match = /^((?:ssh-|ecdsa-sha2-|sk-)\S+)[ \t]+([A-Za-z0-9+/]+={0,2})(?:\s|$)/.exec(line);
+  if(!match)
+    throw new Error('Expected an OpenSSH public key file');
+  const blob = Buffer.from(match[2], 'base64');
+  if(Agent.publicKeyType(blob) !== match[1])
+    throw new Error('SSH public key type does not match its blob');
+  return blob;
 }
 
 function sshString(value) {
@@ -45,33 +29,37 @@ function sshString(value) {
   return Buffer.concat([length, bytes]);
 }
 
-async function deriveKeys(namespace, salt, selector, {env = process.env} = {}) {
-  const agent = createAgent(env.SSH_AUTH_SOCK || (process.platform === 'win32' ? 'pageant' : ''));
-  const key = await resolveKey(selector, agent);
-  if(!['ssh-rsa', 'ssh-ed25519'].includes(key.type))
-    throw new Error(`Unsupported key type: ${key.type}`);
+const KEY_TYPES = ['ssh-rsa', 'ssh-ed25519'];
 
+async function signWithAgent(selector, data, env) {
+  const publicKey = publicKeyFile(selector);
+  if(!env.SSH_AUTH_SOCK)
+    throw new Error('No SSH agent socket (SSH_AUTH_SOCK is not set)');
+  const socket = net.connect(env.SSH_AUTH_SOCK);
+  const agent = new Agent(socket);
+  try {
+    const key = await agent.lookupKey(publicKey || selector, {types: KEY_TYPES});
+    const rsa = key.type === 'ssh-rsa';
+    const {wire} = await agent.sign(key.blob, data, {flags: rsa ? Agent.RSA_SHA2_512 : 0});
+    return {key, wire};
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function deriveKeys(namespace, salt, selector, {env = process.env} = {}) {
   // Reproduce OpenSSH's SSHSIG envelope, not just the raw agent signature.
   const fields = [sshString(namespace), sshString(''), sshString('sha512')];
   const message = createHash('sha512').update(salt).digest();
   const data = Buffer.concat([Buffer.from('SSHSIG'), ...fields, sshString(message)]);
-  let signature;
-  if(key.isPrivateKey()) {
-    signature = key.sign(data, key.type === 'ssh-rsa' ? 'sha512' : undefined);
-    if(signature instanceof Error)
-      throw signature;
-  } else {
-    signature = await promisify(agent.sign.bind(agent))(key, data, {hash: 'sha512'});
-  }
-  const algorithm = key.type === 'ssh-rsa' ? 'rsa-sha2-512' : key.type;
+  const {key, wire} = await signWithAgent(selector, data, env);
   const version = Buffer.from([0, 0, 0, 1]);
   const blob = Buffer.concat([
-    Buffer.from('SSHSIG'), version, sshString(key.getPublicSSH()), ...fields,
-    sshString(Buffer.concat([sshString(algorithm), sshString(signature)])),
+    Buffer.from('SSHSIG'), version, sshString(key.blob), ...fields, sshString(wire),
   ]);
   const material = createHash('sha512').update(blob).digest('hex');
   return {
-    fingerprint: fingerprint(key),
+    fingerprint: key.fingerprintSHA256,
     enc: createHash('sha256').update('enc:' + material).digest(),
     mac: createHash('sha256').update('mac:' + material).digest(),
   };

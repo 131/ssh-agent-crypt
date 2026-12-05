@@ -32,10 +32,7 @@
   },
   "homepage": "https://github.com/131/ssh-agent-crypt#readme",
   "dependencies": {
-    "ssh2": "^1.16.0"
-  },
-  "devDependencies": {
-    "ssh-agent-js": "^2.0.4"
+    "ssh-agent-js": "^3.0.0"
   },
   "main": "index.js",
   "engines": {

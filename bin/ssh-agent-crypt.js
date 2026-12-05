@@ -10,7 +10,7 @@ function usage() {
   ssh-agent-crypt -decrypt [key]   < encrypted > plaintext
 
 Key can be:
-  - path to a key file
+  - path to an OpenSSH public key file (key must be loaded in the agent)
   - key comment (e.g. "user@host")
   - SHA256 fingerprint
   - MD5 fingerprint

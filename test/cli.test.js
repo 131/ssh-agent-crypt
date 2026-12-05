@@ -188,25 +188,7 @@ test("rejects ecdsa identities", async () => {
   });
 });
 
-test("round-trips with a private key path without ssh-agent", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ssh-agent-crypt-"));
-  const env = {...process.env};
-  delete env.SSH_AUTH_SOCK;
-  delete env.SSH_AGENT_PID;
 
-  try {
-    const local = createKey(tmpDir, "local@test");
-    const plaintext = "local private key works\n";
-    const encrypted = run("bash", [CLI_PATH, local.privateKey], {env, input: plaintext});
-    assertSuccess(encrypted, "encrypt with private key path");
-
-    const decrypted = run("bash", [CLI_PATH, "-decrypt", local.privateKey], {env, input: encrypted.stdout});
-    assertSuccess(decrypted, "decrypt with private key path");
-    assert.equal(decrypted.stdout, plaintext);
-  } finally {
-    fs.rmSync(tmpDir, {recursive: true, force: true});
-  }
-});
 
 test("rejects tampered ciphertext with an HMAC failure", async () => {
   await withAgent(async ({tmpDir, env}) => {
@@ -388,30 +370,38 @@ for(const type of ['ed25519', 'rsa']) {
   });
 }
 
-test('JS private key mode interoperates without an agent', async () => {
+test('Node and Bash use public files through the agent and refuse private files', async () => {
   const {encrypt, decrypt} = require('..');
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-agent-crypt-node-'));
-  const env = {...process.env, SSH_AUTH_SOCK: ''};
-  try {
-    const key = createKey(tmpDir, 'private@test');
-    const armor = await encrypt('private key', key.privateKey, {env});
-    const bash = run('bash', [CLI_PATH, '-decrypt', key.privateKey], {env, input: armor});
-    assertSuccess(bash, 'private key Bash decrypt');
-    assert.equal(bash.stdout, 'private key');
-    const encrypted = run('bash', [CLI_PATH, key.privateKey], {env, input: 'reverse'});
-    assertSuccess(encrypted, 'private key Bash encrypt');
-    assert.equal((await decrypt(encrypted.stdout, key.privateKey, {env})).toString(), 'reverse');
-  } finally {
-    fs.rmSync(tmpDir, {recursive: true, force: true});
-  }
+  await withAgent(async ({tmpDir, env}) => {
+    const key = createKey(tmpDir, 'public@test');
+    addKey(env, key.privateKey);
+    const armor = await encrypt('agent only', key.publicKey, {env});
+    const bash = run('bash', [CLI_PATH, '-decrypt', key.publicKey], {env, input: armor});
+    assertSuccess(bash, 'Bash public key selector');
+    assert.equal(bash.stdout, 'agent only');
+    for(const selectedEnv of [env, {...env, SSH_AUTH_SOCK: ''}]) {
+      await assert.rejects(encrypt('must not encrypt', key.privateKey, {env: selectedEnv}), /public key file/);
+      await assert.rejects(decrypt(armor, key.privateKey, {env: selectedEnv}), /public key file/);
+      for(const args of [[key.privateKey], ['-decrypt', key.privateKey]]) {
+        const result = run('bash', [CLI_PATH, ...args], {env: selectedEnv, input: armor});
+        assert.notEqual(result.status, 0);
+        assert.equal(result.stdout, '');
+        assert.match(result.stderr, /public key file/);
+      }
+    }
+  });
 });
 
-test('JS rejects ECDSA, missing agents and malformed armor', async () => {
+test('JS selects a compatible default key and rejects explicit ECDSA, missing agents and malformed armor', async () => {
   const {encrypt, decrypt} = require('..');
   await withAgent(async ({tmpDir, env}) => {
     const key = createKey(tmpDir, 'ecdsa@test', 'ecdsa');
     addKey(env, key.privateKey);
     await assert.rejects(() => encrypt('secret', undefined, {env}), /Unsupported key type/);
+    const supported = createKey(tmpDir, 'ed25519@test', 'ed25519');
+    addKey(env, supported.privateKey);
+    const armor = await encrypt('secret', undefined, {env});
+    assert.equal((await decrypt(armor, supported.publicKey, {env})).toString(), 'secret');
     await assert.rejects(() => encrypt('secret', key.publicKey, {env}), /Unsupported key type/);
   });
   await assert.rejects(() => encrypt('secret', undefined, {env: {...process.env, SSH_AUTH_SOCK: ''}}));
@@ -480,7 +470,7 @@ for(const type of ['ed25519', 'rsa']) {
       for(const version of ['v1', 'v2', 'v3']) {
         const armored = fs.readFileSync(path.join(fixtures, `${version}.${type}.txt`), 'utf8');
         assert.ok(armored.startsWith(`ssh-agent-crypt:${version}:`));
-        const selectors = [key, `fixture-${type}@test`, ...(version === 'v1' ? [] : [undefined])];
+        const selectors = [key + '.pub', `fixture-${type}@test`, ...(version === 'v1' ? [] : [undefined])];
         for(const selector of selectors) {
           assert.equal((await decrypt(armored, selector, {env})).toString(), 'legacy token', `${version} node ${selector}`);
           const bash = run('bash', [CLI_PATH, '-decrypt', ...(selector ? [selector] : [])], {env, input: armored});
@@ -618,12 +608,10 @@ for(const agentAvailable of [true, false]) {
         delete selectedEnv.SSH_AUTH_SOCK;
         delete selectedEnv.SSH_AGENT_PID;
       }
-      for(const selector of [key.privateKey, key.publicKey]) {
-        const result = run('bash', [CLI_PATH, selector], {env: selectedEnv, input: 'must not encrypt'});
-        assert.notEqual(result.status, 0);
-        assert.equal(result.stdout, '');
-        assert.match(result.stderr, /Unsupported key type: ecdsa-sha2-/);
-      }
+      const result = run('bash', [CLI_PATH, key.publicKey], {env: selectedEnv, input: 'must not encrypt'});
+      assert.notEqual(result.status, 0);
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, /Unsupported key type: ecdsa-sha2-/);
     });
   });
 }
@@ -642,7 +630,7 @@ test('Bash public key files require the agent, even beside a private key', async
       const result = run('bash', [CLI_PATH, key.publicKey], {env: selectedEnv, input: 'must not encrypt'});
       assert.notEqual(result.status, 0);
       assert.equal(result.stdout, '');
-      assert.match(result.stderr, /Unable to derive/);
+      assert.match(result.stderr, /Unable to list|No keys in ssh-agent|Public key is not loaded/);
     }
   });
 });
@@ -665,7 +653,7 @@ exec '${realOpenSSL}' "$@"
       addKey(env, key);
       for(const version of ['v1', 'v2', 'v3']) {
         const armor = fs.readFileSync(path.join(fixtureDir, `${version}.${type}.txt`), 'utf8');
-        for(const selector of [key, key + '.pub', `fixture-${type}@test`, ...(version === 'v1' ? [] : [undefined])]) {
+        for(const selector of [key + '.pub', `fixture-${type}@test`, ...(version === 'v1' ? [] : [undefined])]) {
           const result = run('bash', [CLI_PATH, '-decrypt', ...(selector ? [selector] : [])], {env, input: armor});
           assertSuccess(result, `Bash ${version} ${type}`);
           assert.equal(result.stdout, 'legacy token');
@@ -687,16 +675,16 @@ exec '${realOpenSSL}' "$@"
         if(version !== 'v1')
           mutations.push(armor.replace(`:${version}:`, version === 'v3' ? ':v2:' : ':v3:'));
         for(const input of mutations) {
-          const result = run('bash', [CLI_PATH, '-decrypt', key], {env, input});
+          const result = run('bash', [CLI_PATH, '-decrypt', key + '.pub'], {env, input});
           assert.notEqual(result.status, 0);
           assert.equal(result.stdout, '');
-          await assert.rejects(decrypt(input, key, {env}), /Authentication failed/);
+          await assert.rejects(decrypt(input, key + '.pub', {env}), /Authentication failed/);
         }
         if(version !== 'v3')
           continue;
         const fields = armor.trimEnd().slice('ssh-agent-crypt:v3:'.length).split('.');
         const fixedEnv = {...env, PATH: `${mockDir}:${env.PATH}`, FIXTURE_SALT: fields[1], FIXTURE_IV: fields[2]};
-        const bash = run('bash', [CLI_PATH, key], {env: fixedEnv, input: 'legacy token'});
+        const bash = run('bash', [CLI_PATH, key + '.pub'], {env: fixedEnv, input: 'legacy token'});
         assertSuccess(bash, 'fixed Bash writer');
         assert.equal(bash.stdout, armor);
         // A fresh process loads encrypt after injecting the fixed random bytes.
@@ -710,58 +698,10 @@ exec '${realOpenSSL}' "$@"
           };
           require(process.argv[1]).encrypt('legacy token', process.argv[2]).then(out => process.stdout.write(out));
         `;
-        const node = run('node', ['-e', script, REPO_ROOT, key], {env: fixedEnv});
+        const node = run('node', ['-e', script, REPO_ROOT, key + '.pub'], {env: fixedEnv});
         assertSuccess(node, 'fixed Node writer');
         assert.equal(node.stdout, armor);
       }
-    }
-  });
-});
-
-test('Bash keeps encrypted private key files usable through the agent', async () => {
-  await withAgent(async ({tmpDir, env}) => {
-    for(const type of ['ed25519', 'rsa', 'ecdsa']) {
-      const key = createKey(tmpDir, `encrypted-${type}@test`, type);
-      addKey(env, key.privateKey);
-      assertSuccess(run('ssh-keygen', ['-q', '-p', '-P', '', '-N', 'test-only-passphrase', '-f', key.privateKey]), 'encrypt private key');
-      const encrypted = run('bash', [CLI_PATH, key.privateKey], {env, input: 'agent-unlocked'});
-      if(type === 'ecdsa') {
-        assert.notEqual(encrypted.status, 0);
-        assert.equal(encrypted.stdout, '');
-        assert.match(encrypted.stderr, /Unsupported key type: ecdsa-sha2-/);
-      } else {
-        assertSuccess(encrypted, 'sign encrypted private file through agent');
-        const decoded = run('bash', [CLI_PATH, '-decrypt', key.privateKey], {env, input: encrypted.stdout});
-        assertSuccess(decoded, 'decrypt with encrypted private file');
-        assert.equal(decoded.stdout, 'agent-unlocked');
-      }
-    }
-  });
-});
-
-test('Bash inspects and signs the private file, not a stale public sibling', async () => {
-  await withAgent(async ({tmpDir, env}) => {
-    const ec = createKey(tmpDir, 'stale-ec@test', 'ecdsa');
-    const rsa = createKey(tmpDir, 'stale-rsa@test', 'rsa');
-    const ed = createKey(tmpDir, 'stale-ed@test', 'ed25519');
-    for(const key of [ec, rsa, ed])
-      addKey(env, key.privateKey);
-    const rsaFingerprint = run('ssh-keygen', ['-lf', rsa.publicKey]).stdout.trim().split(/\s+/)[1];
-    fs.copyFileSync(rsa.publicKey, ec.publicKey);
-    fs.copyFileSync(ed.publicKey, rsa.publicKey);
-    for(const selectedEnv of [env, {...env, SSH_AUTH_SOCK: ''}]) {
-      const rejected = run('bash', [CLI_PATH, ec.privateKey], {env: selectedEnv, input: 'must reject'});
-      assert.notEqual(rejected.status, 0);
-      assert.equal(rejected.stdout, '');
-      assert.match(rejected.stderr, /Unsupported key type: ecdsa-sha2-/);
-    }
-    const encrypted = run('bash', [CLI_PATH, rsa.privateKey], {env, input: 'actual RSA key'});
-    assertSuccess(encrypted, 'sign actual private file');
-    assert.ok(encrypted.stdout.startsWith('ssh-agent-crypt:v3:' + rsaFingerprint + '.'));
-    for(const selector of [undefined, rsa.privateKey]) {
-      const decoded = run('bash', [CLI_PATH, '-decrypt', ...(selector ? [selector] : [])], {env, input: encrypted.stdout});
-      assertSuccess(decoded, 'decrypt actual RSA key');
-      assert.equal(decoded.stdout, 'actual RSA key');
     }
   });
 });

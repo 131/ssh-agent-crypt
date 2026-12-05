@@ -26,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/131/ssh-agent-crypt/master/bin/ssh-
 chmod +x ssh-agent-crypt
 
 # go
-go install github.com/131/ssh-agent-crypt/cmd/ssh-agent-crypt@latest
+go install github.com/131/ssh-agent-crypt/v2/cmd/ssh-agent-crypt@latest
 
 # binary, linux
 wget -O ssh-agent-crypt https://github.com/131/ssh-agent-crypt/releases/latest/download/ssh-agent-crypt-linux-amd64
@@ -39,8 +39,9 @@ curl.exe -fsSL -o ssh-agent-crypt.exe https://github.com/131/ssh-agent-crypt/rel
 The [npm](https://www.npmjs.com/package/ssh-agent-crypt) package carries the Node CLI, the [Bash script](bin/ssh-agent-crypt)
 and the `ssh-agent-crypt` module. Binaries are signed on Windows, with
 `SHA256SUMS` on every [release](https://github.com/131/ssh-agent-crypt/releases).
-On Windows the agent is `SSH_AUTH_SOCK` when set, else a running Pageant
-(0.75+), else the OpenSSH agent pipe.
+The Node client requires `SSH_AUTH_SOCK` (Unix socket or Windows named pipe).
+The native Go binary still autodiscovers Pageant and OpenSSH on Windows if
+no socket is specified.
 
 ## Usage
 
@@ -76,11 +77,12 @@ export SSH_AGENT_CRYPT_KEY=user@host
 ssh-agent-crypt < secret.txt > secret.enc
 ```
 
-You can also use a direct private key file, with no need for an agent running.
-Supported key algorithms still apply.
+An OpenSSH public key file can select an identity already loaded in the agent.
+Private key files are not accepted; only the agent signs, for encryption and
+decryption alike.
 
 ```bash
-ssh-agent-crypt ~/.ssh/id_ed25519 < secret.txt > secret.enc
+ssh-agent-crypt ~/.ssh/id_ed25519.pub < secret.txt > secret.enc
 ```
 
 ## What It Does

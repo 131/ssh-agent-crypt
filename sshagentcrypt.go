@@ -100,14 +100,6 @@ type derivedKeys struct {
 	mac         []byte
 }
 
-// signer abstracts an agent-held key or a local private key. Close releases
-// the agent connection, if any.
-type signer interface {
-	PublicKey() ssh.PublicKey
-	Sign(data []byte) (*ssh.Signature, error)
-	Close()
-}
-
 type agentSigner struct {
 	client agent.ExtendedAgent
 	key    ssh.PublicKey
@@ -126,25 +118,6 @@ func (s *agentSigner) Sign(data []byte) (*ssh.Signature, error) {
 	return s.client.SignWithFlags(s.key, data, flags)
 }
 
-type localSigner struct {
-	signer ssh.Signer
-}
-
-func (s *localSigner) PublicKey() ssh.PublicKey { return s.signer.PublicKey() }
-
-func (s *localSigner) Close() {}
-
-func (s *localSigner) Sign(data []byte) (*ssh.Signature, error) {
-	if s.signer.PublicKey().Type() == ssh.KeyAlgoRSA {
-		algorithmSigner, ok := s.signer.(ssh.AlgorithmSigner)
-		if !ok {
-			return nil, errors.New("RSA key does not support rsa-sha2-512")
-		}
-		return algorithmSigner.SignWithAlgorithm(rand.Reader, data, ssh.KeyAlgoRSASHA512)
-	}
-	return s.signer.Sign(rand.Reader, data)
-}
-
 // Fingerprint returns the SHA256 fingerprint of key, as printed by ssh-keygen -l.
 func Fingerprint(key ssh.PublicKey) string {
 	return ssh.FingerprintSHA256(key)
@@ -158,7 +131,7 @@ func checkAlgorithm(key ssh.PublicKey) error {
 	return fmt.Errorf("Unsupported key type: %s", key.Type())
 }
 
-func resolveKey(selector string, options *Options) (signer, error) {
+func resolveKey(selector string, options *Options) (*agentSigner, error) {
 	if selector != "" {
 		if body, err := os.ReadFile(selector); err == nil {
 			return resolveKeyFile(body, options)
@@ -191,13 +164,10 @@ func resolveKey(selector string, options *Options) (signer, error) {
 	return nil, fmt.Errorf("Key not found: %s", selector)
 }
 
-func resolveKeyFile(body []byte, options *Options) (signer, error) {
-	if private, err := ssh.ParsePrivateKey(body); err == nil {
-		return &localSigner{private}, nil
-	}
+func resolveKeyFile(body []byte, options *Options) (*agentSigner, error) {
 	public, _, _, _, err := ssh.ParseAuthorizedKey(body)
 	if err != nil {
-		return nil, fmt.Errorf("Unsupported key file: %w", err)
+		return nil, fmt.Errorf("Expected an OpenSSH public key file: %w", err)
 	}
 	if err := checkAlgorithm(public); err != nil {
 		return nil, err
