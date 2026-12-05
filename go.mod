@@ -1,6 +1,6 @@
-module github.com/131/ssh-agent-crypt
+module github.com/131/ssh-agent-crypt/v2
 
-// version: 1.4.4
+// version: 2.0.0
 
 go 1.22
 
